@@ -214,7 +214,7 @@ def api_start():
 
     payload = request.get_json(silent=True) or {}
     url = (payload.get("url") or DEFAULT_TARGET_URL).strip()
-    concurrency = max(1, min(int(payload.get("concurrency", 2)), 20))
+    concurrency = max(1, min(int(payload.get("concurrency", 1)), 10))
     timeout = max(5, min(int(payload.get("timeout", 30)), 120))
     max_retries = max(0, min(int(payload.get("max_retries", 1)), 5))
     proxy_limit = int(payload.get("proxy_limit", 40))
