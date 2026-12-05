@@ -59,7 +59,7 @@ class XboxAPI:
 
     def __init__(
         self,
-        url: str = "https://www.gamertag.net/check",
+        url: str = "https://www.gamertagavailability.com/",
         proxies: Optional[List[str]] = None,
         concurrency: int = 5,
         timeout: int = 15,
