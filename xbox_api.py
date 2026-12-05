@@ -12,6 +12,25 @@ SITE_URL = "https://www.gamertagavailability.com/"
 MIN_WORD_LENGTH = 1
 MAX_WORD_LENGTH = 15
 
+CHROMIUM_ARGS = [
+    "--no-sandbox",
+    "--disable-setuid-sandbox",
+    "--disable-dev-shm-usage",
+    "--disable-gpu",
+    "--disable-software-rasterizer",
+    "--no-zygote",
+    "--disable-extensions",
+    "--disable-background-networking",
+    "--disable-default-apps",
+    "--disable-sync",
+    "--disable-translate",
+    "--hide-scrollbars",
+    "--metrics-recording-only",
+    "--mute-audio",
+    "--no-first-run",
+    "--safebrowsing-disable-auto-update",
+]
+
 
 def clean_text(text: str) -> str:
     return re.sub(r"\s+", " ", text or "").strip().lower()
@@ -124,10 +143,10 @@ class XboxAPI:
         self,
         url: str = SITE_URL,
         proxies: Optional[List[str]] = None,
-        concurrency: int = 2,
+        concurrency: int = 1,
         timeout: int = 30,
         max_retries: int = 1,
-        request_interval: float = 0.25,
+        request_interval: float = 0.5,
     ):
         self.url = (url or SITE_URL).strip()
         self.proxy_pool = ProxyPool(proxies=proxies)
@@ -153,20 +172,33 @@ class XboxAPI:
         async with self._start_lock:
             if self._browser is not None:
                 return
-            self._playwright = await async_playwright().start()
-            self._browser = await self._playwright.chromium.launch(
-                headless=True,
-                args=["--no-sandbox", "--disable-dev-shm-usage"],
-            )
+            try:
+                self._playwright = await async_playwright().start()
+                self._browser = await self._playwright.chromium.launch(
+                    headless=True,
+                    args=CHROMIUM_ARGS,
+                )
+            except Exception as exc:
+                await self._cleanup_browser_only()
+                raise RuntimeError(f"Chromium launch failed: {exc}") from exc
+
+    async def _cleanup_browser_only(self):
+        if self._browser is not None:
+            try:
+                await self._browser.close()
+            except Exception:
+                pass
+            self._browser = None
+        if self._playwright is not None:
+            try:
+                await self._playwright.stop()
+            except Exception:
+                pass
+            self._playwright = None
 
     async def close(self):
         async with self._start_lock:
-            if self._browser is not None:
-                await self._browser.close()
-                self._browser = None
-            if self._playwright is not None:
-                await self._playwright.stop()
-                self._playwright = None
+            await self._cleanup_browser_only()
 
     async def wait_for_slot(self):
         async with self._rate_lock:
