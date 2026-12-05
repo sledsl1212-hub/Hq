@@ -1,1 +1,228 @@
 
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Gamertag Checker</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #0b1120;
+      color: #e2e8f0;
+      margin: 0;
+      padding: 20px;
+    }
+    .container {
+      max-width: 860px;
+      margin: 0 auto;
+      background: #111827;
+      border: 1px solid #1f2937;
+      border-radius: 12px;
+      padding: 20px;
+    }
+    h1 {
+      margin: 0 0 16px;
+      font-size: 1.35rem;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+    label {
+      display: block;
+      font-size: 0.85rem;
+      color: #9ca3af;
+      margin-bottom: 4px;
+    }
+    input, textarea {
+      width: 100%;
+      box-sizing: border-box;
+      padding: 9px 10px;
+      border-radius: 8px;
+      border: 1px solid #374151;
+      background: #030712;
+      color: #f9fafb;
+      font-size: 0.95rem;
+    }
+    textarea {
+      min-height: 90px;
+      resize: vertical;
+    }
+    .actions {
+      display: flex;
+      gap: 10px;
+      margin: 14px 0;
+    }
+    button {
+      padding: 10px 18px;
+      border: none;
+      border-radius: 8px;
+      font-weight: 600;
+      cursor: pointer;
+      font-size: 0.95rem;
+    }
+    #startBtn {
+      background: #16a34a;
+      color: #ffffff;
+    }
+    #stopBtn {
+      background: #dc2626;
+      color: #ffffff;
+    }
+    .stats {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin: 14px 0;
+      font-size: 0.9rem;
+    }
+    .badge {
+      background: #030712;
+      border: 1px solid #374151;
+      padding: 6px 10px;
+      border-radius: 8px;
+    }
+    .results {
+      background: #030712;
+      border: 1px solid #374151;
+      border-radius: 8px;
+      padding: 12px;
+      max-height: 320px;
+      overflow-y: auto;
+      font-family: monospace;
+      font-size: 0.85rem;
+      white-space: pre-wrap;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>Gamertag Checker Dashboard</h1>
+
+    <div class="grid">
+      <div>
+        <label for="url">Target URL</label>
+        <input id="url" type="text" value="{{ default_url }}" />
+      </div>
+      <div>
+        <label for="concurrency">Concurrency</label>
+        <input id="concurrency" type="number" value="5" min="1" max="50" />
+      </div>
+      <div>
+        <label for="timeout">Timeout (sec)</label>
+        <input id="timeout" type="number" value="15" min="3" max="120" />
+      </div>
+      <div>
+        <label for="proxyLimit">Proxy Limit</label>
+        <input id="proxyLimit" type="number" value="40" min="0" max="500" />
+      </div>
+    </div>
+
+    <div>
+      <label for="tagsInput">Gamertags (optional — leave blank to load from list.txt)</label>
+      <textarea id="tagsInput" placeholder="One gamertag per line..."></textarea>
+    </div>
+
+    <div class="actions">
+      <button id="startBtn" onclick="startCheck()">Start</button>
+      <button id="stopBtn" onclick="stopCheck()">Stop</button>
+    </div>
+
+    <div class="stats">
+      <span class="badge" id="statusMsg">Status: Idle</span>
+      <span class="badge" id="progressStat">Checked: 0/0</span>
+      <span class="badge" id="availStat">Available: 0</span>
+      <span class="badge" id="takenStat">Taken: 0</span>
+      <span class="badge" id="errStat">Other/Errors: 0</span>
+      <span class="badge" id="proxyStat">Proxies: 0/0</span>
+    </div>
+
+    <div class="results" id="resultsBox">Waiting to start...</div>
+  </div>
+
+  <script>
+    let pollTimer = null;
+
+    function getPayload() {
+      const rawTags = document.getElementById("tagsInput").value
+        .split(/\r?\n/)
+        .map(s => s.trim())
+        .filter(Boolean);
+
+      const payload = {
+        url: document.getElementById("url").value.trim(),
+        concurrency: Number(document.getElementById("concurrency").value || 5),
+        timeout: Number(document.getElementById("timeout").value || 15),
+        proxy_limit: Number(document.getElementById("proxyLimit").value || 40),
+      };
+      if (rawTags.length > 0) {
+        payload.gamertags = rawTags;
+      }
+      return payload;
+    }
+
+    async function startCheck() {
+      const res = await fetch("/api/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(getPayload()),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        alert(data.error || "Failed to start");
+        return;
+      }
+      startPolling();
+      await refreshStatus();
+    }
+
+    async function stopCheck() {
+      await fetch("/api/stop", { method: "POST" });
+      await refreshStatus();
+    }
+
+    async function refreshStatus() {
+      const res = await fetch("/api/status");
+      const data = await res.json();
+      if (!data.ok) return;
+
+      document.getElementById("statusMsg").textContent = "Status: " + data.message;
+      document.getElementById("progressStat").textContent = `Checked: ${data.checked}/${data.total}`;
+      document.getElementById("availStat").textContent = `Available: ${data.available_count}`;
+      document.getElementById("takenStat").textContent = `Taken: ${data.taken_count}`;
+      document.getElementById("errStat").textContent = `Other/Errors: ${data.error_count}`;
+      document.getElementById("proxyStat").textContent =
+        `Proxies: ${data.active_proxies ?? 0}/${data.tracked_proxies ?? 0}`;
+
+      const lines = [];
+      for (const item of (data.available || [])) {
+        lines.push(`[AVAILABLE] ${item.gamertag} (${item.detail || ""})`);
+      }
+      for (const item of (data.taken || [])) {
+        lines.push(`[TAKEN] ${item.gamertag}`);
+      }
+      for (const item of (data.errors || [])) {
+        lines.push(`[${(item.status || "ERROR").toUpperCase()}] ${item.gamertag}: ${item.detail || ""}`);
+      }
+
+      document.getElementById("resultsBox").textContent =
+        lines.length ? lines.join("\n") : "No results yet...";
+
+      if (!data.running && pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+    }
+
+    function startPolling() {
+      if (pollTimer) clearInterval(pollTimer);
+      pollTimer = setInterval(refreshStatus, 800);
+    }
+
+    refreshStatus();
+  </script>
+</body>
+</html>
