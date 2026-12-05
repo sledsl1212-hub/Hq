@@ -10,7 +10,7 @@ from xbox_api import XboxAPI
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_LIST_FILE = BASE_DIR / "list.txt"
 DEFAULT_PROXY_FILE = BASE_DIR / "proxy.txt"
-DEFAULT_TARGET_URL = os.getenv("XBOX_CHECK_URL", "https://example.com/check")
+DEFAULT_TARGET_URL = os.getenv("XBOX_CHECK_URL", "https://www.gamertag.net/check")
 
 app = Flask(__name__)
 
@@ -133,19 +133,26 @@ async def _run_async_checker(
 
     async with api:
         async def handle_one(tag: str):
-            if state.should_stop():
+            try:
+                if state.should_stop():
+                    return
+                res = await api.check_gamertag(tag)
+                if not state.should_stop():
+                    state.record_result(res)
+            except asyncio.CancelledError:
                 return
-            res = await api.check_gamertag(tag)
-            state.record_result(res)
 
         tasks = [asyncio.create_task(handle_one(tag)) for tag in gamertags]
-        for coro in asyncio.as_completed(tasks):
-            if state.should_stop():
-                for t in tasks:
-                    if not t.done():
-                        t.cancel()
-                break
-            await coro
+        try:
+            for coro in asyncio.as_completed(tasks):
+                if state.should_stop():
+                    for t in tasks:
+                        if not t.done():
+                            t.cancel()
+                    break
+                await coro
+        finally:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     if state.should_stop():
         state.finish(f"Stopped at {state.checked}/{state.total}")
@@ -178,7 +185,7 @@ def _worker_entry(
 
 @app.route("/")
 def index():
-    return render_template("index.html")
+    return render_template("index.html", default_url=DEFAULT_TARGET_URL)
 
 
 @app.route("/api/start", methods=["POST"])
