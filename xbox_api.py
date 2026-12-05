@@ -1,9 +1,63 @@
 import asyncio
 import itertools
-import json
 import re
-from typing import Any, Dict, List, Optional, Tuple
-import aiohttp
+from typing import Dict, List, Optional, Tuple
+
+from playwright.async_api import (
+    async_playwright,
+    TimeoutError as PlaywrightTimeoutError,
+)
+
+SITE_URL = "https://www.gamertagavailability.com/"
+MIN_WORD_LENGTH = 1
+MAX_WORD_LENGTH = 15
+
+
+def clean_text(text: str) -> str:
+    return re.sub(r"\s+", " ", text or "").strip().lower()
+
+
+def classify_result(text: str, gamertag: str) -> str:
+    cleaned_body = clean_text(text)
+    tag = clean_text(gamertag)
+
+    if not cleaned_body or not tag:
+        return "unknown"
+
+    if tag not in cleaned_body:
+        return "unknown"
+
+    taken_phrases = [
+        "not available",
+        "already taken",
+        "is unavailable",
+        "gamertag is taken",
+        "is invalid",
+        "cannot be used",
+        "can't be used",
+    ]
+    if any(phrase in cleaned_body for phrase in taken_phrases):
+        return "taken"
+
+    reserved_phrases = [
+        "reserved",
+        "restricted",
+        "not eligible",
+        "gamertag is blocked",
+    ]
+    if any(phrase in cleaned_body for phrase in reserved_phrases):
+        return "reserved"
+
+    available_phrases = [
+        "seems to be available",
+        "appears to be available",
+        "is available",
+        "currently available",
+    ]
+    if any(phrase in cleaned_body for phrase in available_phrases):
+        return "available"
+
+    return "unknown"
 
 
 class ProxyPool:
@@ -52,26 +106,41 @@ class ProxyPool:
                 self._proxies.remove(proxy)
                 self._cycle = itertools.cycle(self._proxies) if self._proxies else itertools.cycle([])
 
+    @staticmethod
+    def to_playwright_proxy(proxy_url: Optional[str]) -> Optional[Dict[str, str]]:
+        if not proxy_url:
+            return None
+        return {"server": proxy_url}
+
 
 class XboxAPI:
-    """Async Xbox gamertag checker with concurrency control and proxy support."""
+    """Playwright-backed Xbox gamertag checker compatible with the Flask worker."""
 
-    GAMERTAG_REGEX = re.compile(r"^[A-Za-z][A-Za-z0-9 ]{0,14}$")
+    GAMERTAG_REGEX = re.compile(
+        rf"^[A-Za-z][A-Za-z0-9 ]{{{max(0, MIN_WORD_LENGTH - 1)},{MAX_WORD_LENGTH - 1}}}$"
+    )
 
     def __init__(
         self,
-        url: str = "https://www.gamertagavailability.com/",
+        url: str = SITE_URL,
         proxies: Optional[List[str]] = None,
-        concurrency: int = 5,
-        timeout: int = 15,
-        max_retries: int = 2,
+        concurrency: int = 2,
+        timeout: int = 30,
+        max_retries: int = 1,
+        request_interval: float = 0.25,
     ):
-        self.url = url
+        self.url = (url or SITE_URL).strip()
         self.proxy_pool = ProxyPool(proxies=proxies)
         self.semaphore = asyncio.Semaphore(max(1, concurrency))
-        self.timeout = aiohttp.ClientTimeout(total=timeout)
+        self.timeout_ms = max(5, timeout) * 1000
         self.max_retries = max_retries
-        self._session: Optional[aiohttp.ClientSession] = None
+        self.request_interval = request_interval
+
+        self._playwright = None
+        self._browser = None
+        self._start_lock = asyncio.Lock()
+        self._rate_lock = asyncio.Lock()
+        self._last_request = 0.0
 
     async def __aenter__(self):
         await self.start()
@@ -81,28 +150,39 @@ class XboxAPI:
         await self.close()
 
     async def start(self):
-        if self._session is None or self._session.closed:
-            headers = {
-                "User-Agent": (
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/124.0.0.0 Safari/537.36"
-                ),
-                "Accept": "application/json, text/plain, text/html;q=0.9,*/*;q=0.8",
-            }
-            self._session = aiohttp.ClientSession(headers=headers, timeout=self.timeout)
+        async with self._start_lock:
+            if self._browser is not None:
+                return
+            self._playwright = await async_playwright().start()
+            self._browser = await self._playwright.chromium.launch(
+                headless=True,
+                args=["--no-sandbox", "--disable-dev-shm-usage"],
+            )
 
     async def close(self):
-        if self._session and not self._session.closed:
-            await self._session.close()
+        async with self._start_lock:
+            if self._browser is not None:
+                await self._browser.close()
+                self._browser = None
+            if self._playwright is not None:
+                await self._playwright.stop()
+                self._playwright = None
+
+    async def wait_for_slot(self):
+        async with self._rate_lock:
+            loop = asyncio.get_running_loop()
+            elapsed = loop.time() - self._last_request
+            if elapsed < self.request_interval:
+                await asyncio.sleep(self.request_interval - elapsed)
+            self._last_request = loop.time()
 
     @staticmethod
     def validate_gamertag(gamertag: str) -> Tuple[bool, str]:
-        if not gamertag or not gamertag.strip():
+        if not isinstance(gamertag, str) or not gamertag.strip():
             return False, "Empty gamertag"
         tag = gamertag.strip()
-        if len(tag) > 15:
-            return False, "Exceeds 15 characters"
+        if len(tag) < MIN_WORD_LENGTH or len(tag) > MAX_WORD_LENGTH:
+            return False, f"Length must be {MIN_WORD_LENGTH}-{MAX_WORD_LENGTH} characters"
         if tag.startswith(" ") or tag.endswith(" "):
             return False, "Cannot start or end with a space"
         if "  " in tag:
@@ -111,91 +191,117 @@ class XboxAPI:
             return False, "Invalid characters or must start with a letter"
         return True, "Valid"
 
-    def _parse_json_status(self, data: Any, http_status: int) -> Optional[Tuple[str, str]]:
-        if not isinstance(data, dict):
-            return None
-        for key in ("status", "availability", "state", "result"):
-            val = data.get(key)
-            if isinstance(val, str):
-                v = val.strip().lower()
-                if v in ("available", "free", "open", "unclaimed"):
-                    return "available", f"Available (HTTP {http_status})"
-                if v in ("taken", "unavailable", "claimed", "exists", "in_use", "in use"):
-                    return "taken", f"Taken (HTTP {http_status})"
-        for key in ("available", "is_available", "isAvailable"):
-            val = data.get(key)
-            if isinstance(val, bool):
-                return (
-                    ("available", f"Available (HTTP {http_status})")
-                    if val
-                    else ("taken", f"Taken (HTTP {http_status})")
-                )
-        return None
+    @staticmethod
+    def is_challenge(text: str) -> bool:
+        markers = [
+            "captcha",
+            "verify you are human",
+            "access denied",
+            "temporarily blocked",
+            "security challenge",
+            "just a moment...",
+        ]
+        cleaned = clean_text(text)
+        return any(marker in cleaned for marker in markers)
 
-    def _interpret_status(self, body_text: str, http_status: int = 200) -> Tuple[str, str]:
-        lowered = body_text.lower()
-        if "cf-browser-verification" in lowered or "challenge-platform" in lowered or "just a moment..." in lowered:
-            return "blocked", f"Cloudflare challenge (HTTP {http_status})"
-        if "captcha" in lowered or "g-recaptcha" in lowered or "h-captcha" in lowered:
-            return "captcha", f"CAPTCHA challenge (HTTP {http_status})"
+    async def _single_attempt(self, gamertag: str, proxy: Optional[str]) -> Tuple[str, str]:
+        await self.start()
+        await self.wait_for_slot()
 
-        stripped = body_text.strip()
-        if stripped.startswith("{") or stripped.startswith("["):
+        context = None
+        page = None
+        try:
+            context = await self._browser.new_context(
+                proxy=self.proxy_pool.to_playwright_proxy(proxy)
+            )
+            page = await context.new_page()
+            page.set_default_timeout(self.timeout_ms)
+
+            await page.goto(self.url, wait_until="domcontentloaded")
+
+            inputs = page.locator('input[type="text"], input:not([type])')
+            target_input = None
+            for i in range(await inputs.count()):
+                field = inputs.nth(i)
+                if await field.is_visible():
+                    target_input = field
+                    break
+
+            if target_input is None:
+                return "unknown", "Input field not found on page"
+
+            await target_input.fill(gamertag)
+
+            form = target_input.locator("xpath=ancestor::form")
+            if await form.count():
+                submit = form.locator('button[type="submit"], input[type="submit"]')
+                if await submit.count():
+                    await submit.first.click()
+                else:
+                    await target_input.press("Enter")
+            else:
+                await target_input.press("Enter")
+
             try:
-                parsed = json.loads(stripped)
-                json_res = self._parse_json_status(parsed, http_status)
-                if json_res:
-                    return json_res
-            except json.JSONDecodeError:
+                await page.wait_for_function(
+                    """
+                    (tag) => {
+                        const text = (document.body?.innerText || "").toLowerCase();
+                        const hasTag = text.includes(tag);
+                        const hasStatus =
+                            text.includes("not available") ||
+                            text.includes("already taken") ||
+                            text.includes("unavailable") ||
+                            text.includes("is available") ||
+                            text.includes("reserved") ||
+                            text.includes("restricted");
+                        return hasTag && hasStatus;
+                    }
+                    """,
+                    arg=gamertag.strip().lower(),
+                    timeout=min(12_000, self.timeout_ms),
+                )
+            except PlaywrightTimeoutError:
                 pass
 
-        snippet = " ".join(body_text.split())[:180]
-        return "unknown", f"HTTP {http_status} | {snippet or 'empty body'}"
+            raw_body = await page.locator("body").inner_text()
+            if self.is_challenge(raw_body):
+                return "blocked", "Bot / challenge page detected"
+
+            status = classify_result(raw_body, gamertag)
+            detail_map = {
+                "available": "Available (Playwright)",
+                "taken": "Taken (Playwright)",
+                "reserved": "Reserved / Restricted (Playwright)",
+                "unknown": f"Unmatched | {clean_text(raw_body)[:140] or 'empty body'}",
+            }
+            return status, detail_map.get(status, "Unknown")
+
+        finally:
+            if page is not None:
+                try:
+                    await page.close()
+                except Exception:
+                    pass
+            if context is not None:
+                try:
+                    await context.close()
+                except Exception:
+                    pass
 
     async def check_gamertag(self, gamertag: str) -> Dict[str, str]:
         valid, reason = self.validate_gamertag(gamertag)
         if not valid:
             return {"gamertag": gamertag, "status": "invalid", "detail": reason}
 
-        if self._session is None or self._session.closed:
-            await self.start()
-
         async with self.semaphore:
             last_error = "Unknown error"
             for attempt in range(self.max_retries + 1):
                 proxy = await self.proxy_pool.get_proxy()
                 try:
-                    async with self._session.get(
-                        self.url,
-                        params={"q": gamertag},
-                        proxy=proxy,
-                    ) as resp:
-                        status_code = resp.status
-                        body = await resp.text(errors="replace")
-
-                        if status_code == 429:
-                            await self.proxy_pool.report_failure(proxy)
-                            last_error = "Rate limited (HTTP 429)"
-                            await asyncio.sleep(1.5 * (attempt + 1))
-                            continue
-
-                        if status_code >= 500:
-                            await self.proxy_pool.report_failure(proxy)
-                            last_error = f"Server error (HTTP {status_code})"
-                            await asyncio.sleep(0.5 * (attempt + 1))
-                            continue
-
-                        status, detail = self._interpret_status(body, status_code)
-                        if status in ("blocked", "captcha"):
-                            await self.proxy_pool.report_failure(proxy)
-                            return {
-                                "gamertag": gamertag,
-                                "status": status,
-                                "detail": detail,
-                                "proxy": proxy or "direct",
-                            }
-
-                        await self.proxy_pool.report_success(proxy)
+                    status, detail = await self._single_attempt(gamertag.strip(), proxy)
+                    if status == "blocked":
+                        await self.proxy_pool.report_failure(proxy)
                         return {
                             "gamertag": gamertag,
                             "status": status,
@@ -203,7 +309,25 @@ class XboxAPI:
                             "proxy": proxy or "direct",
                         }
 
-                except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                    if status == "unknown" and attempt < self.max_retries:
+                        last_error = detail
+                        await asyncio.sleep(0.5 * (attempt + 1))
+                        continue
+
+                    await self.proxy_pool.report_success(proxy)
+                    return {
+                        "gamertag": gamertag,
+                        "status": status,
+                        "detail": detail,
+                        "proxy": proxy or "direct",
+                    }
+
+                except PlaywrightTimeoutError:
+                    await self.proxy_pool.report_failure(proxy)
+                    last_error = "Playwright timeout"
+                    if attempt < self.max_retries:
+                        await asyncio.sleep(0.5 * (attempt + 1))
+                except Exception as exc:
                     await self.proxy_pool.report_failure(proxy)
                     last_error = f"{type(exc).__name__}: {exc}"
                     if attempt < self.max_retries:
