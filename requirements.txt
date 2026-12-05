@@ -1,4 +1,2 @@
-Flask
-aiohttp
-requests
-gunicorn
+flask
+playwright
