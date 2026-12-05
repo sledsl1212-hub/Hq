@@ -1,7 +1,8 @@
 import asyncio
 import itertools
+import json
 import re
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 import aiohttp
 
 
@@ -87,7 +88,7 @@ class XboxAPI:
                     "AppleWebKit/537.36 (KHTML, like Gecko) "
                     "Chrome/124.0.0.0 Safari/537.36"
                 ),
-                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept": "application/json, text/plain, text/html;q=0.9,*/*;q=0.8",
             }
             self._session = aiohttp.ClientSession(headers=headers, timeout=self.timeout)
 
@@ -110,19 +111,45 @@ class XboxAPI:
             return False, "Invalid characters or must start with a letter"
         return True, "Valid"
 
-    def _interpret_status(self, html_text: str, http_status: int = 200) -> Tuple[str, str]:
-        lowered = html_text.lower()
+    def _parse_json_status(self, data: Any, http_status: int) -> Optional[Tuple[str, str]]:
+        if not isinstance(data, dict):
+            return None
+        for key in ("status", "availability", "state", "result"):
+            val = data.get(key)
+            if isinstance(val, str):
+                v = val.strip().lower()
+                if v in ("available", "free", "open", "unclaimed"):
+                    return "available", f"Available (HTTP {http_status})"
+                if v in ("taken", "unavailable", "claimed", "exists", "in_use", "in use"):
+                    return "taken", f"Taken (HTTP {http_status})"
+        for key in ("available", "is_available", "isAvailable"):
+            val = data.get(key)
+            if isinstance(val, bool):
+                return (
+                    ("available", f"Available (HTTP {http_status})")
+                    if val
+                    else ("taken", f"Taken (HTTP {http_status})")
+                )
+        return None
+
+    def _interpret_status(self, body_text: str, http_status: int = 200) -> Tuple[str, str]:
+        lowered = body_text.lower()
         if "cf-browser-verification" in lowered or "challenge-platform" in lowered or "just a moment..." in lowered:
             return "blocked", f"Cloudflare challenge (HTTP {http_status})"
         if "captcha" in lowered or "g-recaptcha" in lowered or "h-captcha" in lowered:
             return "captcha", f"CAPTCHA challenge (HTTP {http_status})"
 
-        if any(phrase in lowered for phrase in ["is available", "available!", "gamertag available", "not taken", "is free"]):
-            return "available", f"Available (HTTP {http_status})"
-        if any(phrase in lowered for phrase in ["unavailable", "is taken", "already taken", "in use", "already exists"]):
-            return "taken", f"Taken (HTTP {http_status})"
+        stripped = body_text.strip()
+        if stripped.startswith("{") or stripped.startswith("["):
+            try:
+                parsed = json.loads(stripped)
+                json_res = self._parse_json_status(parsed, http_status)
+                if json_res:
+                    return json_res
+            except json.JSONDecodeError:
+                pass
 
-        snippet = " ".join(html_text.split())[:160]
+        snippet = " ".join(body_text.split())[:180]
         return "unknown", f"HTTP {http_status} | {snippet or 'empty body'}"
 
     async def check_gamertag(self, gamertag: str) -> Dict[str, str]:
