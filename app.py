@@ -10,7 +10,7 @@ from xbox_api import XboxAPI
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_LIST_FILE = BASE_DIR / "list.txt"
 DEFAULT_PROXY_FILE = BASE_DIR / "proxy.txt"
-DEFAULT_TARGET_URL = os.getenv("XBOX_CHECK_URL", "https://www.gamertag.net/check")
+DEFAULT_TARGET_URL = os.getenv("XBOX_CHECK_URL", "https://www.gamertagavailability.com/")
 
 app = Flask(__name__)
 
@@ -142,17 +142,36 @@ async def _run_async_checker(
             except asyncio.CancelledError:
                 return
 
-        tasks = [asyncio.create_task(handle_one(tag)) for tag in gamertags]
+        pending = {asyncio.create_task(handle_one(tag)) for tag in gamertags}
         try:
-            for coro in asyncio.as_completed(tasks):
+            while pending:
                 if state.should_stop():
-                    for t in tasks:
-                        if not t.done():
-                            t.cancel()
+                    for task in pending:
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(*pending, return_exceptions=True)
                     break
-                await coro
+
+                done, pending = await asyncio.wait(
+                    pending,
+                    timeout=0.25,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for task in done:
+                    if not task.cancelled():
+                        exc = task.exception()
+                        if exc:
+                            state.record_result({
+                                "gamertag": "unknown",
+                                "status": "error",
+                                "detail": f"{type(exc).__name__}: {exc}",
+                            })
         finally:
-            await asyncio.gather(*tasks, return_exceptions=True)
+            if pending:
+                for task in pending:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
 
     if state.should_stop():
         state.finish(f"Stopped at {state.checked}/{state.total}")
