@@ -50,7 +50,7 @@ class CheckerJobState:
             status = result.get("status", "unknown")
             if status == "available":
                 self.available.append(result)
-            elif status == "taken":
+            elif status in ("taken", "reserved"):
                 self.taken.append(result)
             else:
                 self.errors.append(result)
@@ -214,9 +214,9 @@ def api_start():
 
     payload = request.get_json(silent=True) or {}
     url = (payload.get("url") or DEFAULT_TARGET_URL).strip()
-    concurrency = max(1, min(int(payload.get("concurrency", 5)), 50))
-    timeout = max(3, min(int(payload.get("timeout", 15)), 120))
-    max_retries = max(0, min(int(payload.get("max_retries", 2)), 10))
+    concurrency = max(1, min(int(payload.get("concurrency", 2)), 20))
+    timeout = max(5, min(int(payload.get("timeout", 30)), 120))
+    max_retries = max(0, min(int(payload.get("max_retries", 1)), 5))
     proxy_limit = int(payload.get("proxy_limit", 40))
 
     raw_tags = payload.get("gamertags")
