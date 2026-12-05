@@ -1,36 +1,8 @@
 import asyncio
 import itertools
 import re
-from html.parser import HTMLParser
 from typing import Dict, List, Optional, Tuple
 import aiohttp
-
-
-class ResultParser(HTMLParser):
-    """Parses HTML response to extract gamertag availability status."""
-
-    def __init__(self):
-        super().__init__()
-        self._in_yres = False
-        self._chunks: List[str] = []
-
-    def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]):
-        if tag.lower() == "div":
-            attr_dict = dict(attrs)
-            if attr_dict.get("id") == "yres":
-                self._in_yres = True
-                self._chunks = []
-
-    def handle_endtag(self, tag: str):
-        if tag.lower() == "div" and self._in_yres:
-            self._in_yres = False
-
-    def handle_data(self, data: str):
-        if self._in_yres:
-            self._chunks.append(data)
-
-    def get_text(self) -> str:
-        return " ".join(" ".join(self._chunks).split()).strip()
 
 
 class ProxyPool:
@@ -87,7 +59,7 @@ class XboxAPI:
 
     def __init__(
         self,
-        url: str,
+        url: str = "https://www.gamertag.net/check",
         proxies: Optional[List[str]] = None,
         concurrency: int = 5,
         timeout: int = 15,
@@ -138,23 +110,20 @@ class XboxAPI:
             return False, "Invalid characters or must start with a letter"
         return True, "Valid"
 
-    def _interpret_status(self, html_text: str) -> Tuple[str, str]:
+    def _interpret_status(self, html_text: str, http_status: int = 200) -> Tuple[str, str]:
         lowered = html_text.lower()
         if "cf-browser-verification" in lowered or "challenge-platform" in lowered or "just a moment..." in lowered:
-            return "blocked", "Cloudflare challenge detected"
+            return "blocked", f"Cloudflare challenge (HTTP {http_status})"
         if "captcha" in lowered or "g-recaptcha" in lowered or "h-captcha" in lowered:
-            return "captcha", "CAPTCHA challenge detected"
+            return "captcha", f"CAPTCHA challenge (HTTP {http_status})"
 
-        parser = ResultParser()
-        parser.feed(html_text)
-        extracted = parser.get_text()
-        target = extracted.lower() if extracted else lowered
+        if any(phrase in lowered for phrase in ["is available", "available!", "gamertag available", "not taken", "is free"]):
+            return "available", f"Available (HTTP {http_status})"
+        if any(phrase in lowered for phrase in ["unavailable", "is taken", "already taken", "in use", "already exists"]):
+            return "taken", f"Taken (HTTP {http_status})"
 
-        if any(phrase in target for phrase in ["available", "not taken", "is free"]):
-            return "available", extracted or "Gamertag appears available"
-        if any(phrase in target for phrase in ["taken", "unavailable", "in use", "already exists"]):
-            return "taken", extracted or "Gamertag is taken"
-        return "unknown", extracted or "Could not determine status from response"
+        snippet = " ".join(html_text.split())[:160]
+        return "unknown", f"HTTP {http_status} | {snippet or 'empty body'}"
 
     async def check_gamertag(self, gamertag: str) -> Dict[str, str]:
         valid, reason = self.validate_gamertag(gamertag)
@@ -189,7 +158,7 @@ class XboxAPI:
                             await asyncio.sleep(0.5 * (attempt + 1))
                             continue
 
-                        status, detail = self._interpret_status(body)
+                        status, detail = self._interpret_status(body, status_code)
                         if status in ("blocked", "captcha"):
                             await self.proxy_pool.report_failure(proxy)
                             return {
